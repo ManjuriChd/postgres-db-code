@@ -8,7 +8,8 @@
 -- Sorting and paging happen in the database. Page size is chosen by the caller (API default 20).
 -- An empty query pages with an ordered index and an estimated total. It does not
 -- recount or re-sort the catalog on every scroll. Exact names do the same with a
--- single count, then LIMIT/OFFSET. Fuzzy matches still scan.
+-- single count, then LIMIT/OFFSET. Partial matches and suggestions use the small
+-- distinct name lists, not a scan of the catalog.
 
 CREATE OR REPLACE FUNCTION intelligence.search_models(
     p_q text,
@@ -30,6 +31,7 @@ RETURNS TABLE (
 LANGUAGE plpgsql
 STABLE
 AS $$
+#variable_conflict use_column
 DECLARE
     v_term text := lower(btrim(coalesce(p_q, '')));
     v_sort text;
@@ -40,6 +42,8 @@ DECLARE
     v_has_model boolean := false;
     v_has_provider boolean := false;
     v_where text;
+    v_model_names text[] := ARRAY[]::text[];
+    v_provider_names text[] := ARRAY[]::text[];
     v_sql text;
 BEGIN
     v_sort := CASE p_sort_key
@@ -135,68 +139,111 @@ BEGIN
         RETURN;
     END IF;
 
-    -- %% becomes a single % after format(). %L quotes the term. %I quotes the sort column.
-    v_sql := format($query$
-        WITH params AS (
-            SELECT %L::text AS term
-        ),
-        exact AS (
-            SELECT
-                EXISTS (
-                    SELECT 1
+    -- Partial and typo searches match the small name lists, then page those exact
+    -- names. Scanning all 5M rows here is what left the grid blank while typing.
+    EXECUTE format($names$
+        SELECT coalesce(array_agg(lower(matched.name)), ARRAY[]::text[])
+        FROM (
+            WITH RECURSIVE names AS (
+                (
+                    SELECT m.model_name AS name
                     FROM intelligence.models m
-                    CROSS JOIN params p
-                    WHERE lower(m.model_name) = p.term
-                ) AS has_model,
-                EXISTS (
-                    SELECT 1
+                    ORDER BY m.model_name
+                    LIMIT 1
+                )
+                UNION ALL
+                SELECT next_name.name
+                FROM names
+                CROSS JOIN LATERAL (
+                    SELECT m.model_name AS name
                     FROM intelligence.models m
-                    CROSS JOIN params p
-                    WHERE lower(m.provider) = p.term
-                ) AS has_provider
-        ),
-        filtered AS (
-            SELECT m.*
-            FROM intelligence.models m
-            CROSS JOIN params p
-            CROSS JOIN exact e
-            WHERE p.term = ''
+                    WHERE m.model_name > names.name
+                    ORDER BY m.model_name
+                    LIMIT 1
+                ) AS next_name
+            )
+            SELECT names.name
+            FROM names
+            WHERE lower(names.name) LIKE '%%' || %L || '%%'
                OR (
-                    (e.has_model OR e.has_provider)
-                    AND (lower(m.model_name) = p.term OR lower(m.provider) = p.term)
-                  )
-               OR (
-                    p.term <> ''
-                    AND NOT (e.has_model OR e.has_provider)
+                    char_length(%L) > 2
                     AND (
-                        lower(m.model_name) LIKE '%%' || p.term || '%%'
-                        OR lower(m.provider) LIKE '%%' || p.term || '%%'
-                        OR (
-                            char_length(p.term) > 2
-                            AND (
-                                similarity(lower(m.model_name), p.term) > 0.28
-                                OR similarity(lower(m.provider), p.term) > 0.28
-                                OR word_similarity(p.term, lower(m.model_name)) > 0.40
-                                OR word_similarity(p.term, lower(m.provider)) > 0.40
-                            )
-                        )
+                        similarity(lower(names.name), %L) > 0.28
+                        OR word_similarity(%L, lower(names.name)) > 0.40
                     )
-                  )
-        )
+               )
+        ) AS matched
+    $names$, v_term, v_term, v_term, v_term)
+        INTO v_model_names;
+
+    EXECUTE format($names$
+        SELECT coalesce(array_agg(lower(matched.name)), ARRAY[]::text[])
+        FROM (
+            WITH RECURSIVE names AS (
+                (
+                    SELECT m.provider AS name
+                    FROM intelligence.models m
+                    ORDER BY m.provider
+                    LIMIT 1
+                )
+                UNION ALL
+                SELECT next_name.name
+                FROM names
+                CROSS JOIN LATERAL (
+                    SELECT m.provider AS name
+                    FROM intelligence.models m
+                    WHERE m.provider > names.name
+                    ORDER BY m.provider
+                    LIMIT 1
+                ) AS next_name
+            )
+            SELECT names.name
+            FROM names
+            WHERE lower(names.name) LIKE '%%' || %L || '%%'
+               OR (
+                    char_length(%L) > 2
+                    AND (
+                        similarity(lower(names.name), %L) > 0.28
+                        OR word_similarity(%L, lower(names.name)) > 0.40
+                    )
+               )
+        ) AS matched
+    $names$, v_term, v_term, v_term, v_term)
+        INTO v_provider_names;
+
+    IF coalesce(cardinality(v_model_names), 0) = 0
+       AND coalesce(cardinality(v_provider_names), 0) = 0 THEN
+        RETURN;
+    END IF;
+
+    EXECUTE format(
+        $count$
+        SELECT count(*)
+        FROM intelligence.models m
+        WHERE lower(m.model_name) = ANY(%L::text[])
+           OR lower(m.provider) = ANY(%L::text[])
+        $count$,
+        v_model_names,
+        v_provider_names)
+        INTO v_total;
+
+    v_sql := format($query$
         SELECT
-            f.id,
-            f.model_name,
-            f.provider,
-            f.launch_date,
-            f.use_case,
-            f.global_usage,
-            f.reliability_score,
-            COUNT(*) OVER() AS total_count
-        FROM filtered f
-        ORDER BY f.%I %s, f.id ASC
+            m.id,
+            m.model_name,
+            m.provider,
+            m.launch_date,
+            m.use_case,
+            m.global_usage,
+            m.reliability_score,
+            %s::bigint
+        FROM intelligence.models m
+        WHERE lower(m.model_name) = ANY(%L::text[])
+           OR lower(m.provider) = ANY(%L::text[])
+        ORDER BY m.%I %s, m.id ASC
         OFFSET %s
         LIMIT %s
-    $query$, v_term, v_sort, v_dir, v_offset, v_limit);
+    $query$, v_total, v_model_names, v_provider_names, v_sort, v_dir, v_offset, v_limit);
 
     RETURN QUERY EXECUTE v_sql;
 END;
@@ -208,68 +255,113 @@ RETURNS TABLE (
     value text,
     score real
 )
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 AS $$
-    WITH params AS (
-        SELECT lower(btrim(coalesce(p_q, ''))) AS term
+#variable_conflict use_column
+DECLARE
+    v_term text := lower(btrim(coalesce(p_q, '')));
+BEGIN
+    IF v_term = '' OR char_length(v_term) > 200 THEN
+        RETURN;
+    END IF;
+
+    -- Distinct names are a few dozen values. Walking the name index keeps
+    -- type-ahead off the 5M-row scan that made this dropdown lag the grid.
+    RETURN QUERY
+    WITH model_names AS (
+        WITH RECURSIVE names AS (
+            (
+                SELECT m.model_name AS name
+                FROM intelligence.models m
+                ORDER BY m.model_name
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT next_name.name
+            FROM names
+            CROSS JOIN LATERAL (
+                SELECT m.model_name AS name
+                FROM intelligence.models m
+                WHERE m.model_name > names.name
+                ORDER BY m.model_name
+                LIMIT 1
+            ) AS next_name
+        )
+        SELECT names.name
+        FROM names
+    ),
+    provider_names AS (
+        WITH RECURSIVE names AS (
+            (
+                SELECT m.provider AS name
+                FROM intelligence.models m
+                ORDER BY m.provider
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT next_name.name
+            FROM names
+            CROSS JOIN LATERAL (
+                SELECT m.provider AS name
+                FROM intelligence.models m
+                WHERE m.provider > names.name
+                ORDER BY m.provider
+                LIMIT 1
+            ) AS next_name
+        )
+        SELECT names.name
+        FROM names
     ),
     model_hits AS (
         SELECT
             'model'::text AS kind,
-            m.model_name AS value,
+            n.name AS value,
             CASE
-                WHEN lower(m.model_name) = p.term THEN 0::real
-                WHEN lower(m.model_name) LIKE p.term || '%' THEN 0.05::real
-                WHEN lower(m.model_name) LIKE '%' || p.term || '%' THEN 0.20::real
+                WHEN lower(n.name) = v_term THEN 0::real
+                WHEN lower(n.name) LIKE v_term || '%' THEN 0.05::real
+                WHEN lower(n.name) LIKE '%' || v_term || '%' THEN 0.20::real
                 ELSE (1 - GREATEST(
-                    similarity(lower(m.model_name), p.term),
-                    word_similarity(p.term, lower(m.model_name))
+                    similarity(lower(n.name), v_term),
+                    word_similarity(v_term, lower(n.name))
                 ))::real
             END AS score
-        FROM (SELECT DISTINCT model_name FROM intelligence.models) m
-        CROSS JOIN params p
-        WHERE p.term <> ''
-          AND (
-                lower(m.model_name) LIKE '%' || p.term || '%'
-                OR similarity(lower(m.model_name), p.term) > 0.25
-                OR word_similarity(p.term, lower(m.model_name)) > 0.35
-          )
-        ORDER BY score, value
+        FROM model_names n
+        WHERE lower(n.name) LIKE '%' || v_term || '%'
+           OR similarity(lower(n.name), v_term) > 0.25
+           OR word_similarity(v_term, lower(n.name)) > 0.35
+        ORDER BY score, n.name
         LIMIT 6
     ),
     provider_hits AS (
         SELECT
             'provider'::text AS kind,
-            m.provider AS value,
+            n.name AS value,
             CASE
-                WHEN lower(m.provider) = p.term THEN 0::real
-                WHEN lower(m.provider) LIKE p.term || '%' THEN 0.05::real
-                WHEN lower(m.provider) LIKE '%' || p.term || '%' THEN 0.20::real
+                WHEN lower(n.name) = v_term THEN 0::real
+                WHEN lower(n.name) LIKE v_term || '%' THEN 0.05::real
+                WHEN lower(n.name) LIKE '%' || v_term || '%' THEN 0.20::real
                 ELSE (1 - GREATEST(
-                    similarity(lower(m.provider), p.term),
-                    word_similarity(p.term, lower(m.provider))
+                    similarity(lower(n.name), v_term),
+                    word_similarity(v_term, lower(n.name))
                 ))::real
             END AS score
-        FROM (SELECT DISTINCT provider FROM intelligence.models) m
-        CROSS JOIN params p
-        WHERE p.term <> ''
-          AND (
-                lower(m.provider) LIKE '%' || p.term || '%'
-                OR similarity(lower(m.provider), p.term) > 0.25
-                OR word_similarity(p.term, lower(m.provider)) > 0.35
-          )
-        ORDER BY score, value
+        FROM provider_names n
+        WHERE lower(n.name) LIKE '%' || v_term || '%'
+           OR similarity(lower(n.name), v_term) > 0.25
+           OR word_similarity(v_term, lower(n.name)) > 0.35
+        ORDER BY score, n.name
         LIMIT 6
     )
-    SELECT kind, value, score
+    SELECT hits.kind, hits.value, hits.score
     FROM (
         SELECT * FROM model_hits
         UNION ALL
         SELECT * FROM provider_hits
     ) hits
-    ORDER BY score, value
+    ORDER BY hits.score, hits.value
     LIMIT 8;
+END;
 $$;
 
 -- Page the catalog and exact-name results from an index instead of sorting the match set.
