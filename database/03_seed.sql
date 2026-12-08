@@ -10,6 +10,13 @@ DROP INDEX IF EXISTS intelligence.models_provider_trgm_idx;
 DROP INDEX IF EXISTS intelligence.models_model_name_lower_idx;
 DROP INDEX IF EXISTS intelligence.models_provider_lower_idx;
 DROP INDEX IF EXISTS intelligence.models_global_usage_idx;
+DROP INDEX IF EXISTS intelligence.models_model_name_sort_idx;
+DROP INDEX IF EXISTS intelligence.models_provider_sort_idx;
+DROP INDEX IF EXISTS intelligence.models_launch_date_sort_idx;
+DROP INDEX IF EXISTS intelligence.models_use_case_sort_idx;
+DROP INDEX IF EXISTS intelligence.models_reliability_sort_idx;
+DROP INDEX IF EXISTS intelligence.models_name_usage_idx;
+DROP INDEX IF EXISTS intelligence.models_provider_usage_idx;
 
 TRUNCATE intelligence.models RESTART IDENTITY;
 
@@ -99,5 +106,26 @@ CREATE INDEX models_provider_lower_idx
 
 CREATE INDEX models_global_usage_idx
     ON intelligence.models (global_usage DESC, id);
+
+CREATE INDEX models_model_name_sort_idx
+    ON intelligence.models (model_name, id);
+
+CREATE INDEX models_provider_sort_idx
+    ON intelligence.models (provider, id);
+
+CREATE INDEX models_launch_date_sort_idx
+    ON intelligence.models (launch_date, id);
+
+CREATE INDEX models_use_case_sort_idx
+    ON intelligence.models (use_case, id);
+
+CREATE INDEX models_reliability_sort_idx
+    ON intelligence.models (reliability_score, id);
+
+CREATE INDEX models_name_usage_idx
+    ON intelligence.models (lower(model_name), global_usage DESC, id);
+
+CREATE INDEX models_provider_usage_idx
+    ON intelligence.models (lower(provider), global_usage DESC, id);
 
 ANALYZE intelligence.models;

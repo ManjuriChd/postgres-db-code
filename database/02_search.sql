@@ -6,6 +6,9 @@
 --   3. Otherwise match by substring, then trigram similarity (typo tolerance).
 --   4. Suggestions rank exact matches first (score 0 is best), then prefix, then fuzzy.
 -- Sorting and paging happen in the database. Page size is chosen by the caller (API default 20).
+-- An empty query pages with an ordered index and an estimated total. It does not
+-- recount or re-sort the catalog on every scroll. Exact names do the same with a
+-- single count, then LIMIT/OFFSET. Fuzzy matches still scan.
 
 CREATE OR REPLACE FUNCTION intelligence.search_models(
     p_q text,
@@ -33,6 +36,10 @@ DECLARE
     v_dir text;
     v_offset integer := GREATEST(coalesce(p_offset, 0), 0);
     v_limit integer := LEAST(GREATEST(coalesce(p_limit, 20), 1), 100);
+    v_total bigint;
+    v_has_model boolean := false;
+    v_has_provider boolean := false;
+    v_where text;
     v_sql text;
 BEGIN
     v_sort := CASE p_sort_key
@@ -49,6 +56,84 @@ BEGIN
         WHEN 'asc' THEN 'ASC'
         ELSE 'DESC'
     END;
+
+    -- Empty catalog: index order + LIMIT. Counting 5M rows here is what made every
+    -- scroll page take as long as the first page.
+    IF v_term = '' THEN
+        SELECT CASE
+                   WHEN c.reltuples > 0 THEN c.reltuples::bigint
+                   ELSE (SELECT count(*) FROM intelligence.models)
+               END
+        INTO v_total
+        FROM pg_class c
+        WHERE c.oid = 'intelligence.models'::regclass;
+
+        v_total := coalesce(v_total, 0);
+
+        v_sql := format($query$
+            SELECT
+                m.id,
+                m.model_name,
+                m.provider,
+                m.launch_date,
+                m.use_case,
+                m.global_usage,
+                m.reliability_score,
+                %s::bigint
+            FROM intelligence.models m
+            ORDER BY m.%I %s, m.id ASC
+            OFFSET %s
+            LIMIT %s
+        $query$, v_total, v_sort, v_dir, v_offset, v_limit);
+
+        RETURN QUERY EXECUTE v_sql;
+        RETURN;
+    END IF;
+
+    SELECT EXISTS (
+               SELECT 1 FROM intelligence.models m WHERE lower(m.model_name) = v_term
+           ),
+           EXISTS (
+               SELECT 1 FROM intelligence.models m WHERE lower(m.provider) = v_term
+           )
+    INTO v_has_model, v_has_provider;
+
+    -- Exact model or provider: one indexed count, then a page. Not a window over the sort.
+    IF v_has_model OR v_has_provider THEN
+        IF v_has_model AND NOT v_has_provider THEN
+            v_where := format('lower(m.model_name) = %L', v_term);
+        ELSIF v_has_provider AND NOT v_has_model THEN
+            v_where := format('lower(m.provider) = %L', v_term);
+        ELSE
+            v_where := format(
+                '(lower(m.model_name) = %L OR lower(m.provider) = %L)',
+                v_term,
+                v_term);
+        END IF;
+
+        EXECUTE format('SELECT count(*) FROM intelligence.models m WHERE %s', v_where)
+            INTO v_total;
+
+        v_sql := format($query$
+            SELECT
+                m.id,
+                m.model_name,
+                m.provider,
+                m.launch_date,
+                m.use_case,
+                m.global_usage,
+                m.reliability_score,
+                %s::bigint
+            FROM intelligence.models m
+            WHERE %s
+            ORDER BY m.%I %s, m.id ASC
+            OFFSET %s
+            LIMIT %s
+        $query$, v_total, v_where, v_sort, v_dir, v_offset, v_limit);
+
+        RETURN QUERY EXECUTE v_sql;
+        RETURN;
+    END IF;
 
     -- %% becomes a single % after format(). %L quotes the term. %I quotes the sort column.
     v_sql := format($query$
@@ -186,3 +271,25 @@ AS $$
     ORDER BY score, value
     LIMIT 8;
 $$;
+
+-- Page the catalog and exact-name results from an index instead of sorting the match set.
+CREATE INDEX IF NOT EXISTS models_model_name_sort_idx
+    ON intelligence.models (model_name, id);
+
+CREATE INDEX IF NOT EXISTS models_provider_sort_idx
+    ON intelligence.models (provider, id);
+
+CREATE INDEX IF NOT EXISTS models_launch_date_sort_idx
+    ON intelligence.models (launch_date, id);
+
+CREATE INDEX IF NOT EXISTS models_use_case_sort_idx
+    ON intelligence.models (use_case, id);
+
+CREATE INDEX IF NOT EXISTS models_reliability_sort_idx
+    ON intelligence.models (reliability_score, id);
+
+CREATE INDEX IF NOT EXISTS models_name_usage_idx
+    ON intelligence.models (lower(model_name), global_usage DESC, id);
+
+CREATE INDEX IF NOT EXISTS models_provider_usage_idx
+    ON intelligence.models (lower(provider), global_usage DESC, id);
